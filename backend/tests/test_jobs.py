@@ -268,6 +268,47 @@ async def test_pause_resume_and_auto_pause_on_challenge() -> None:
 
 
 @pytest.mark.asyncio
+async def test_browser_requests_project_file_and_continues_from_result() -> None:
+    tool = ToolDef(name="read_file", input_schema={
+        "type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"],
+    })
+    req = _make_request("Which version is in the project manifest?", tools=[tool])
+    req.system = "The project manifest is conf/project.toml."
+    req.tool_choice = {"type": "tool", "name": "read_file"}
+
+    async def handler(idx: int, prompt: str, new_chat: bool, cancel_check: Any) -> str:
+        if idx == 1:
+            assert prompt.startswith("You are the coding agent")
+            assert req.system in prompt
+            return "I will read the manifest."
+        if idx == 2:
+            assert not new_chat and "requires a tool call" in prompt
+            return '@@TOOL_CALL@@{"name":"read_file","input":{"path":"conf/project.toml"}}@@END@@'
+        assert 'version = "2.4"' in prompt
+        assert "[Tool Result tool_use_id=" in prompt
+        return "The project version is 2.4."
+
+    mgr = JobManager(FakeDriver(handler), FakeLogStore(), FakeRuntimeConfigManager())
+    await mgr.start()
+    try:
+        first = await mgr.submit_and_wait(req, "ip")
+        assert first.stop_reason == "tool_use"
+        req.messages.extend([
+            MessageInput(role="assistant", content=first.content_blocks),
+            MessageInput(role="user", content=[{
+                "type": "tool_result", "tool_use_id": first.tool_calls[0]["id"],
+                "content": 'version = "2.4"',
+            }]),
+        ])
+        req.tool_choice = "auto"
+        final = await mgr.submit_and_wait(req, "ip")
+        assert final.stop_reason == "end_turn"
+        assert final.reply_text == "The project version is 2.4."
+    finally:
+        await mgr.stop()
+
+
+@pytest.mark.asyncio
 async def test_tool_validation_retry_once_and_success() -> None:
     tools = [
         ToolDef(

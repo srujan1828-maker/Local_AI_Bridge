@@ -177,6 +177,9 @@ class ExtensionBridgeDriver:
         old_ws = self._ws
         self._ws = ws
         if old_ws is not None and old_ws is not ws:
+            self._fail_all_pending(BrowserUnavailableError(
+                "Extension connection was replaced during the request.", bridge_state="error"
+            ))
             with contextlib.suppress(Exception):
                 await old_ws.close(code=4000, reason="Replaced by newer extension connection")
         changed = self._set_state("starting", None)

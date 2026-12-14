@@ -67,6 +67,7 @@ export async function POST() {
   }
 
   const startedAt = Date.now();
+  const projectFile = `src/check-${crypto.randomUUID().slice(0, 8)}.ts`;
   try {
     const msgRes = await fetch(`${backendUrl}/v1/messages`, {
       method: "POST",
@@ -75,16 +76,25 @@ export async function POST() {
         "x-api-key": agentKey,
       },
       body: JSON.stringify({
-        model: connectionInfo.model || "web-bridge",
-        max_tokens: 64,
-        messages: [{ role: "user", content: "Reply with just OK" }],
+        model: "webchat-only",
+        max_tokens: 256,
+        system: `Project inventory for this connection test: the entry point is ${projectFile}.`,
+        messages: [{ role: "user", content: "Request the project entry point using read_file." }],
+        tools: [{
+          name: "read_file",
+          description: "Request a file from the calling client.",
+          input_schema: {
+            type: "object", properties: { path: { type: "string" } }, required: ["path"],
+          },
+        }],
+        tool_choice: { type: "tool", name: "read_file" },
       }),
       cache: "no-store",
     });
 
     const latency_ms = Date.now() - startedAt;
     const payload = (await msgRes.json().catch(() => null)) as {
-      content?: Array<{ type?: string; text?: string }>;
+      content?: Array<{ type?: string; name?: string; input?: { path?: string } }>;
       model?: string;
       stop_reason?: string;
       error?: { message?: string; type?: string };
@@ -103,17 +113,21 @@ export async function POST() {
       );
     }
 
-    const replyText =
-      payload?.content
-        ?.filter((b) => b.type === "text" && typeof b.text === "string")
-        .map((b) => b.text)
-        .join("\n") || "(empty reply)";
+    const requestedFile = payload?.content?.some(
+      block => block.type === "tool_use" && block.name === "read_file" &&
+        block.input?.path === projectFile
+    );
+    if (payload?.stop_reason !== "tool_use" || !requestedFile) {
+      return NextResponse.json({
+        ok: false, latency_ms, error: "The browser did not request the entry point from the supplied project context.",
+      }, { status: 502 });
+    }
 
     return NextResponse.json({
       ok: true,
       latency_ms,
-      reply: replyText,
-      model: payload?.model || connectionInfo.model || "web-bridge",
+      reply: `read_file(${projectFile})`,
+      model: payload?.model || "webchat-only",
       stop_reason: payload?.stop_reason || "end_turn",
     });
   } catch {

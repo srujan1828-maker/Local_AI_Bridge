@@ -132,9 +132,16 @@ async function findOrOpenTargetTab(siteConfig, targetSite, activate = false) {
     SITE_URLS.gemini;
   const origin = new URL(targetUrl).origin;
   const allTabs = await chrome.tabs.query({ url: `${origin}/*` });
-  const tabs = (allTabs || []).filter(
-    (t) => !isRestrictedUrl(t?.url || t?.pendingUrl)
-  );
+  const tabs = (allTabs || []).filter((t) => {
+    const url = t?.pendingUrl || t?.url;
+    if (isRestrictedUrl(url)) return false;
+    const page = new URL(url);
+    if (page.origin !== origin) return false;
+    if (origin === "https://gemini.google.com") {
+      return /^\/(?:u\/\d+\/)?app(?:\/|$)/.test(page.pathname);
+    }
+    return true;
+  });
 
   let tab =
     tabs.find((t) => t.active) ||
@@ -443,6 +450,7 @@ async function connectWebSocket(forceReconnect = false) {
 
   const cfg = await getConfig();
   runtimeStatus.targetSite = cfg.targetSite;
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
   let wsUrl;
   try {
     wsUrl = toWsUrl(cfg.backendUrl, cfg.apiKey);
@@ -476,6 +484,7 @@ async function connectWebSocket(forceReconnect = false) {
     });
 
     socket.addEventListener("message", (event) => {
+      if (ws !== socket) return;
       try {
         const payload = JSON.parse(String(event.data));
         void handleBackendMessage(payload);
@@ -485,21 +494,21 @@ async function connectWebSocket(forceReconnect = false) {
     });
 
     socket.addEventListener("close", (ev) => {
-      if (ws === socket) {
-        ws = null;
-      }
+      if (ws !== socket) return;
+      ws = null;
       if (heartbeatTimer) {
         clearInterval(heartbeatTimer);
         heartbeatTimer = null;
       }
       runtimeStatus.connected = false;
       runtimeStatus.lastError = ev.reason || `WebSocket closed (${ev.code})`;
-      if (ev.code !== 4401 && ev.code !== 4409) {
+      if (ev.code !== 4000 && ev.code !== 4401 && ev.code !== 4409) {
         scheduleReconnect();
       }
     });
 
     socket.addEventListener("error", () => {
+      if (ws !== socket) return;
       runtimeStatus.connected = false;
       runtimeStatus.lastError = "Cannot reach WebChat Bridge backend";
     });

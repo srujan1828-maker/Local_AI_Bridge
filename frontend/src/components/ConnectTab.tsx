@@ -125,13 +125,16 @@ export function ConnectTab({ onError }: ConnectTabProps) {
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
               Configure Claude Code or any Anthropic SDK client to route{" "}
               <code className="font-mono">/v1/messages</code> through WebChat
-              Bridge.
+                Bridge. Start Claude Code in the project directory so its tools can read
+                the files. For a custom client, send project instructions in the system
+                field, declare tools, and return each tool result on the next turn.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              title="Send a test prompt to the browser chat"
               onClick={handleTestConnection}
               disabled={testing}
               className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-indigo-500 disabled:opacity-50"

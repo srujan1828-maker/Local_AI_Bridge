@@ -14,10 +14,18 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
-from app.bridge.prompt_builder import BuiltPrompt, build_prompt
+from app.bridge.prompt_builder import BuiltPrompt, PromptTooLargeError, build_prompt
 from app.bridge.tool_protocol import build_correction_prompt, parse_reply
 from app.bridge.webchat import BrowserUnavailableError
-from app.models import CurrentJobInfo, LogRecord, MessagesRequest, RequestSummary, RuntimeConfig
+from app.models import (
+    BROWSER_ONLY_MODEL,
+    CurrentJobInfo,
+    LogRecord,
+    MessagesRequest,
+    RequestSummary,
+    RuntimeConfig,
+)
+from app.obsidian import session_scope
 from app.providers.clients import (
     ProviderAuthError,
     ProviderConfigError,
@@ -25,6 +33,7 @@ from app.providers.clients import (
     ProviderTransientError,
     execute_api_provider,
 )
+from app.providers.store import ProviderRecord
 
 try:
     from app.storage.redaction import redact_secrets
@@ -218,6 +227,7 @@ class JobManager:
             built = build_prompt(
                 job.request,
                 max_tool_result_chars=cfg.max_tool_result_chars,
+                enforce_limit=False,
                 max_prompt_chars=getattr(cfg, "max_prompt_chars", 48000),
             )
             job.built = built
@@ -313,6 +323,11 @@ class JobManager:
         if not was_paused:
             self._schedule_event("paused", {"reason": reason})
 
+    def _has_api_candidate(self) -> bool:
+        return self._provider_manager is not None and any(
+            c.kind != "webchat" for c in self._provider_manager.get_ordered_candidates()
+        )
+
     async def resume(self) -> tuple[bool, str]:
         """Check driver health under browser lock and resume only if ready."""
         async with self._browser_lock:
@@ -323,7 +338,7 @@ class JobManager:
             else:
                 state = "ready"
 
-            if state != "ready":
+            if state != "ready" and not self._has_api_candidate():
                 self._paused = True
                 self._pause_reason = state
                 return False, state
@@ -413,6 +428,14 @@ class JobManager:
             "last_successful_reply_at": self._last_successful_reply_at,
         }
 
+    def _route_candidates(self, request: MessagesRequest) -> list[ProviderRecord]:
+        if self._provider_manager is None:
+            return []
+        candidates = self._provider_manager.get_ordered_candidates()
+        if request.model == BROWSER_ONLY_MODEL:
+            return [provider for provider in candidates if provider.kind == "webchat"]
+        return candidates
+
     async def submit_and_wait(
         self,
         request: MessagesRequest,
@@ -425,14 +448,9 @@ class JobManager:
                 f"Bridge is paused ({self._pause_reason or 'manual'})."
             )
 
-        candidates = (
-            self._provider_manager.get_ordered_candidates()
-            if self._provider_manager is not None
-            else []
-        )
-        has_api_fallback = any(c.kind != "webchat" for c in candidates)
+        candidates = self._route_candidates(request)
         top_is_api = bool(candidates and candidates[0].kind != "webchat")
-        if not has_api_fallback and hasattr(self._driver, "get_state"):
+        if self._provider_manager is None and hasattr(self._driver, "get_state"):
             driver_state = self._driver.get_state().get("bridge_state")
             if driver_state in _AUTO_PAUSE_STATES:
                 self.pause(reason=str(driver_state))
@@ -657,6 +675,8 @@ class JobManager:
                             ) from exc
                 if require_ready_before_run and hasattr(self._driver, "get_state"):
                     dstate = str(self._driver.get_state().get("bridge_state", "ready"))
+                    if dstate != "ready" and hasattr(self._driver, "check_health"):
+                        dstate = str(await self._driver.check_health())
                     if dstate != "ready":
                         raise BrowserUnavailableError(
                             f"WebChat driver is {dstate}",
@@ -675,6 +695,8 @@ class JobManager:
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str, str, int, int]:
         new_chat = cfg.conversation_mode == "new_chat"
         total_input_chars = len(built.prompt_text)
+
+        built.check_size(cfg.max_prompt_chars)
 
         raw_reply = await self._driver.send_prompt(
             built.prompt_text,
@@ -703,11 +725,13 @@ class JobManager:
                     bridge_state="ready",
                 )
 
-        parsed = parse_reply(raw_reply, job.request.tools)
+        parsed = parse_reply(raw_reply, job.request.tools, job.request.tool_choice)
         if parsed.validation_errors:
             correction_prompt = build_correction_prompt(
                 parsed.validation_errors, job.request.tools
             )
+            if cfg.max_prompt_chars > 0 and len(correction_prompt) > cfg.max_prompt_chars:
+                raise PromptTooLargeError("Tool correction exceeds the browser prompt limit.")
             total_input_chars += len(correction_prompt)
             retry_reply = await self._driver.send_prompt(
                 correction_prompt,
@@ -716,11 +740,15 @@ class JobManager:
                 stable_s=cfg.reply_stable_seconds,
                 cancel_check=cancel_check,
             )
-            retry_parsed = parse_reply(retry_reply, job.request.tools)
+            retry_parsed = parse_reply(retry_reply, job.request.tools, job.request.tool_choice)
             raw_reply = retry_reply
             if not retry_parsed.validation_errors:
                 parsed = retry_parsed
             else:
+                choice = job.request.tool_choice
+                choice_type = choice.get("type") if isinstance(choice, dict) else choice
+                if choice_type in ("any", "required", "tool"):
+                    raise ProviderTransientError("Browser did not return the required tool call.")
                 parsed.content_blocks = [{"type": "text", "text": retry_reply}]
                 parsed.tool_calls = []
                 parsed.stop_reason = "end_turn"
@@ -764,13 +792,20 @@ class JobManager:
         base_built = build_prompt(
             job.request,
             max_tool_result_chars=cfg.max_tool_result_chars,
+            enforce_limit=False,
             max_prompt_chars=getattr(cfg, "max_prompt_chars", 48000),
         )
+        scope = session_scope(job.request, job.job_id)
         obsidian_context = ""
         if self._obsidian_brain is not None and getattr(cfg, "obsidian_enabled", True):
             try:
-                obsidian_context = self._obsidian_brain.build_context_snippet(
+                await asyncio.to_thread(
+                    self._obsidian_brain.record_request, scope, job.job_id, job.request
+                )
+                obsidian_context = await asyncio.to_thread(
+                    self._obsidian_brain.build_context_snippet,
                     base_built.last_user_text,
+                    scope=scope,
                     max_chars=getattr(cfg, "obsidian_max_context_chars", 4000),
                 )
             except Exception as obs_exc:
@@ -780,6 +815,7 @@ class JobManager:
             build_prompt(
                 job.request,
                 max_tool_result_chars=cfg.max_tool_result_chars,
+                enforce_limit=False,
                 max_prompt_chars=getattr(cfg, "max_prompt_chars", 48000),
                 extra_context=obsidian_context,
             )
@@ -810,7 +846,12 @@ class JobManager:
                     out_tokens,
                 ) = await self._run_locked_webchat_attempt(job, built, cfg, _cancel_check)
             else:
-                candidates = self._provider_manager.get_ordered_candidates()
+                candidates = self._route_candidates(job.request)
+                if not candidates and job.request.model == BROWSER_ONLY_MODEL:
+                    raise BrowserUnavailableError(
+                        "No enabled browser provider is currently available for webchat-only.",
+                        bridge_state="error",
+                    )
                 if not candidates:
                     raise BrowserUnavailableError(
                         "All configured AI providers are disabled, cooling down, or "
@@ -884,6 +925,7 @@ class JobManager:
                     except asyncio.CancelledError:
                         raise
                     except (
+                        PromptTooLargeError,
                         ProviderQuotaError,
                         ProviderAuthError,
                         ProviderConfigError,
@@ -892,7 +934,9 @@ class JobManager:
                         TimeoutError,
                     ) as exc:
                         reason = redact_secrets(str(exc))
-                        if isinstance(exc, ProviderQuotaError):
+                        if isinstance(exc, PromptTooLargeError):
+                            pass  # This request exceeds the browser budget. Provider is healthy.
+                        elif isinstance(exc, ProviderQuotaError):
                             if exc.is_permanent:
                                 self._provider_manager.mark_exhausted(prov.id, reason)
                             else:
@@ -926,16 +970,28 @@ class JobManager:
                             and getattr(cfg, "obsidian_enabled", True)
                         ):
                             try:
-                                self._obsidian_brain.record_failover_handoff(
+                                await asyncio.to_thread(
+                                    self._obsidian_brain.record_failover_handoff,
+                                    scope=scope,
                                     from_provider=prov.name,
                                     to_provider=next_prov.name,
                                     reason=reason,
                                     last_user_text=built.last_user_text,
                                 )
-                                obsidian_context = self._obsidian_brain.build_context_snippet(
+                                obsidian_context = await asyncio.to_thread(
+                                    self._obsidian_brain.build_context_snippet,
                                     built.last_user_text,
+                                    scope=scope,
                                     max_chars=getattr(cfg, "obsidian_max_context_chars", 4000),
                                 )
+                                built = build_prompt(
+                                    job.request,
+                                    max_tool_result_chars=cfg.max_tool_result_chars,
+                                    enforce_limit=False,
+                                    max_prompt_chars=cfg.max_prompt_chars,
+                                    extra_context=obsidian_context,
+                                )
+                                job.built = built
                                 await self._emit_event(
                                     "obsidian_updated",
                                     {"path": "Handoffs/Latest-Handoff.md"},
@@ -960,10 +1016,15 @@ class JobManager:
             if (
                 self._obsidian_brain is not None
                 and getattr(cfg, "obsidian_enabled", True)
-                and (tool_calls or len(raw_reply) >= 40)
             ):
                 try:
-                    self._obsidian_brain.record_turn_summary(
+                    await asyncio.to_thread(
+                        self._obsidian_brain.record_response, scope, job.job_id, content_blocks,
+                        stop_reason, used_provider_name or "WebChat",
+                    )
+                    await asyncio.to_thread(
+                        self._obsidian_brain.record_turn_summary,
+                        scope=scope,
                         provider_name=used_provider_name or "WebChat",
                         model=used_provider_model,
                         last_user_text=built.last_user_text,
@@ -1035,7 +1096,7 @@ class JobManager:
 
         except BrowserUnavailableError as exc:
             latency_ms = int((time.monotonic() - started_mono) * 1000)
-            if exc.bridge_state in _AUTO_PAUSE_STATES:
+            if not self._has_api_candidate() and exc.bridge_state in _AUTO_PAUSE_STATES:
                 self.pause(reason=exc.bridge_state)
             safe_err = redact_secrets(str(exc))
             await self._finalize_log(

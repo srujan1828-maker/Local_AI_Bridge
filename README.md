@@ -163,3 +163,36 @@ Run the complete stack locally with the built-in deterministic mock chat server 
 | Google Drive sync `403` / `401` | Expired test-mode OAuth token, wrong `DRIVE_FILE_ID`, or missing `drive.file` scope | Re-run `python scripts/drive_auth.py`, update `GOOGLE_REFRESH_TOKEN` / `DRIVE_FILE_ID` in `.env`, restart backend, and click **Force Sync**. Chat requests continue working locally even if Drive fails. |
 | Browser CORS error calling backend | Frontend calling backend directly, or `FRONTEND_ORIGIN` mismatch | Always use the Next.js `/api/bridge/*` proxy rather than calling `/admin/*` directly from the browser. Ensure `FRONTEND_ORIGIN` in `backend/.env` exactly matches the dashboard origin. |
 | SSE stream hangs or disconnects (`/admin/events`, `/v1/messages`) | Reverse proxy buffering responses or short idle read timeout | Disable buffering in your reverse proxy (`flush_interval -1` in Caddy; `proxy_buffering off;` and `proxy_read_timeout 3600s;` in nginx). See [docs/DEPLOY.md](docs/DEPLOY.md). |
+
+### Send an API request directly to the browser
+
+Use `webchat-only` as the model in `POST /v1/messages` to route exclusively to
+enabled webchat providers. `web-bridge` uses the provider order in the dashboard.
+For a normal signed-in Chrome tab, start the backend in extension mode, load the
+connector, and connect it to the backend. Playwright mode uses a separate browser
+profile. See [Extension setup](docs/EXTENSION_SETUP.md).
+
+### Recover a coding session from Obsidian
+
+For a multi-turn coding client, send the same `X-Project-Id` and `X-Session-Id` on
+each POST to `/v1/messages`. For separate browser conversations, select **new_chat**
+in the backend and turn off **Reuse one chat** in the extension popup. The equivalent JSON fields are `metadata.project_id`
+and `metadata.session_id`. Headers take precedence. If the client omits a session ID,
+the bridge allocates one and returns it in `X-Session-Id`. Clients that always send
+the complete conversation can continue using the existing request format.
+
+With Obsidian enabled, each turn has a request and response checkpoint under
+`Sessions/<scope>/Turns/`. Scope is derived from the project and session IDs.
+Checkpoints contain the full message history, tool inputs and client-supplied
+results, processed by the bridge's secret redactor. This can include source code
+and large tool outputs. The top-level latest-handoff note remains a dashboard
+overview. Providers read their own session handoff and shared project notes.
+
+After a client restart, send the same project and session IDs, the previous
+successful response's `X-Job-Id` in `X-Resume-From`, and only the new user
+turn. The bridge restores the chosen checkpoint, including its tools and system
+instructions. If that turn requested tools, supply one `tool_result` for every
+pending call, including failures. If the client lost the result, check the
+workspace before repeating any action. A job ID can only restore a turn when
+both checkpoint files were saved. Vault I/O failures are logged and ordinary
+routing continues.

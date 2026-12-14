@@ -241,14 +241,17 @@ def _validate_tool_payload(
     return tool_use_block, None
 
 
-def parse_reply(raw_text: str, tools: list[ToolDef] | None) -> ParsedReply:
+def parse_reply(
+    raw_text: str, tools: list[ToolDef] | None, tool_choice: dict[str, Any] | str | None = None
+) -> ParsedReply:
     """Parse a webchat reply into Anthropic content blocks and validated tool calls.
 
     If `tools` is empty or None, all `@@TOOL_CALL@@...@@END@@` markers are treated as
     plain text (defense against prompt/tool-call injection).
     Markers inside markdown fenced code blocks at the top level are also treated as plain text.
     """
-    if not tools:
+    choice = tool_choice.get("type") if isinstance(tool_choice, dict) else tool_choice
+    if not tools or choice == "none":
         return ParsedReply(
             content_blocks=[{"type": "text", "text": raw_text}],
             tool_calls=[],
@@ -296,6 +299,13 @@ def parse_reply(raw_text: str, tools: list[ToolDef] | None) -> ParsedReply:
     if not content_blocks:
         content_blocks.append({"type": "text", "text": raw_text})
 
+    if choice in ("any", "required", "tool") and not tool_calls:
+        validation_errors.append("The client requires a tool call on this turn.")
+    if choice == "tool" and isinstance(tool_choice, dict):
+        name = tool_choice.get("name")
+        if any(call["name"] != name for call in tool_calls):
+            validation_errors.append(f"The client requires the tool named {name!r}.")
+
     stop_reason: Literal["end_turn", "tool_use"] = (
         "tool_use" if (tool_calls and not validation_errors) else "end_turn"
     )
@@ -333,5 +343,5 @@ def build_correction_prompt(errors: list[str], tools: list[ToolDef] | None = Non
         "print('hello')\n"
         "```\n"
         f"{_TOOL_END}\n"
-        "Or answer in plain text without tool markers."
+        "Answer in plain text only if the client's tool choice permits it."
     )

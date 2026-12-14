@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import re
+import tempfile
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
-from app.storage.redaction import redact_secrets
+from app.models import MessageInput, MessagesRequest
+from app.storage.redaction import redact_obj, redact_secrets
 
 _DEFAULT_NOTES: dict[str, str] = {
     "00-Index.md": (
@@ -77,12 +83,30 @@ def _sanitize_filename_segment(value: str, max_len: int = 20) -> str:
     return cleaned
 
 
+def session_scope(request: MessagesRequest, fallback: str) -> str:
+    metadata = request.metadata or {}
+    identity = [metadata.get("project_id") or "", metadata.get("session_id") or fallback]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def _vault_root(value: Path | str) -> Path:
+    root = Path(value).resolve()
+    if os.name != "nt":
+        return root
+    name = str(root)
+    if name.startswith("\\\\?\\"):
+        return root
+    if name.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + name[2:])
+    return Path("\\\\?\\" + name)
+
+
 class ObsidianBrain:
     """Thread-safe local Markdown vault synced with Obsidian (`[[wikilinks]]`, YAML frontmatter)."""
 
     def __init__(self, vault_path: Path | str) -> None:
         self._lock = threading.RLock()
-        self._vault_path = Path(vault_path).resolve()
+        self._vault_path = _vault_root(vault_path)
         self.ensure_vault_initialized()
 
     @property
@@ -91,7 +115,7 @@ class ObsidianBrain:
             return self._vault_path
 
     def set_vault_path(self, new_path: Path | str) -> Path:
-        resolved = Path(new_path).resolve()
+        resolved = _vault_root(new_path)
         with self._lock:
             self._vault_path = resolved
             self.ensure_vault_initialized()
@@ -157,14 +181,89 @@ class ObsidianBrain:
             self.ensure_vault_initialized()
             target = self._resolve_note_path(rel_path)
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=target.parent, delete=False
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                try:
+                    tmp.write(content)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                except BaseException:
+                    tmp.close()
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+            try:
+                tmp_path.replace(target)
+            finally:
+                tmp_path.unlink(missing_ok=True)
             return {
                 "path": target.relative_to(self._vault_path).as_posix(),
                 "size_bytes": len(content.encode("utf-8")),
                 "updated_at": datetime.now(UTC).isoformat(),
             }
 
-    def build_context_snippet(self, query_text: str, max_chars: int = 4000) -> str:
+    def _journal(self, scope: str, job_id: str, phase: str, payload: dict[str, Any]) -> None:
+        data = {"job_id": job_id, "time": datetime.now(UTC).isoformat(), **payload}
+        body = json.dumps(redact_obj(data), ensure_ascii=False, indent=2)
+        self.write_note(f"Sessions/{scope}/Turns/{job_id}-{phase}.md", f"{body}\n")
+
+    def record_request(self, scope: str, job_id: str, request: MessagesRequest) -> None:
+        self._journal(scope, job_id, "request", {"request": request.model_dump()})
+        states = {}
+        for msg in request.messages:
+            if isinstance(msg.content, str):
+                continue
+            for block in msg.content:
+                if msg.role == "assistant" and block.get("type") == "tool_use":
+                    states[str(block.get("id"))] = [block.get("name"), "pending"]
+                elif msg.role == "user" and block.get("type") == "tool_result":
+                    call = states.setdefault(str(block.get("tool_use_id")), ["tool", "pending"])
+                    call[1] = "failed" if block.get("is_error") else "completed"
+        if states:
+            rows = [f"- {key} {name}: {status}" for key, (name, status) in states.items()]
+            self.write_note(
+                f"Sessions/{scope}/Tool-Results.md", redact_secrets("\n".join(rows))
+            )
+
+    def record_response(
+        self, scope: str, job_id: str, content: list[dict[str, Any]], stop_reason: str,
+        provider: str,
+    ) -> None:
+        self._journal(scope, job_id, "response", {
+            "provider": provider, "content": content, "stop_reason": stop_reason,
+        })
+
+    def restore_turn(self, scope: str, job_id: str, followup: MessagesRequest) -> MessagesRequest:
+        """Restore a specific finished turn in the same session without replaying tools."""
+        if not re.fullmatch(r"job_[0-9a-f]{12}", job_id):
+            raise ValueError("Invalid checkpoint ID.")
+        base = f"Sessions/{scope}/Turns/{job_id}"
+        saved = self.read_note(f"{base}-request.md")
+        reply = self.read_note(f"{base}-response.md")
+        if not saved or not reply:
+            raise ValueError("No completed checkpoint with this ID in this session.")
+        prior = MessagesRequest.model_validate(json.loads(saved)["request"])
+        content = json.loads(reply)["content"]
+        pending = {b["id"] for b in content if b.get("type") == "tool_use"}
+        first = followup.messages[0]
+        results = [
+            b.get("tool_use_id") for b in first.content if b.get("type") == "tool_result"
+        ] if first.role == "user" and isinstance(first.content, list) else []
+        if pending != set(results) or len(results) != len(pending):
+            raise ValueError("Supply one client result for each pending tool call.")
+        updates = {
+            key: getattr(prior, key) for key in ("tools", "system", "tool_choice")
+            if key not in followup.model_fields_set
+        }
+        updates["messages"] = [
+            *prior.messages, MessageInput(role="assistant", content=content), *followup.messages,
+        ]
+        return followup.model_copy(update=updates)
+
+    def build_context_snippet(
+        self, query_text: str, max_chars: int = 4000, *, scope: str | None = None,
+    ) -> str:
         """Assemble concise shared Obsidian notes for prompt injection across providers."""
         if max_chars <= 0:
             return ""
@@ -176,27 +275,40 @@ class ObsidianBrain:
                 "Decisions.md",
                 "Architecture.md",
             ]
+            if scope:
+                priority_paths[:1] = [
+                    f"Sessions/{scope}/Tool-Results.md",
+                    f"Sessions/{scope}/Latest-Handoff.md",
+                ]
             query_words = {w.lower() for w in _TOKEN_WORD_RE.findall(query_text or "")}
             extra_scored: list[tuple[int, str, str]] = []
             seen = set(priority_paths)
 
-            for md_file in self._vault_path.rglob("*.md"):
-                rel_path = md_file.relative_to(self._vault_path)
-                rel = rel_path.as_posix()
-                if any(part.startswith(".") for part in rel_path.parts):
-                    continue
-                if rel in seen or rel in {"00-Index.md", "Session-Log.md"}:
-                    continue
-                try:
-                    txt = md_file.read_text(encoding="utf-8").strip()
-                except OSError:
-                    continue
-                if not txt:
-                    continue
-                low = (rel + "\n" + txt).lower()
-                score = sum(1 for w in query_words if w in low)
-                if score > 0:
-                    extra_scored.append((score, rel, txt))
+            for folder, dirs, files in os.walk(self._vault_path):
+                dirs[:] = [
+                    d for d in dirs if not d.startswith(".") and d != "Sessions"
+                    and not (scope and d == "Handoffs")
+                ]
+                for filename in files:
+                    if not filename.endswith(".md"):
+                        continue
+                    md_file = Path(folder) / filename
+                    rel_path = md_file.relative_to(self._vault_path)
+                    rel = rel_path.as_posix()
+                    if any(part.startswith(".") for part in rel_path.parts):
+                        continue
+                    if rel in seen or rel in {"00-Index.md", "Session-Log.md"}:
+                        continue
+                    try:
+                        txt = md_file.read_text(encoding="utf-8").strip()
+                    except OSError:
+                        continue
+                    if not txt:
+                        continue
+                    low = (rel + "\n" + txt).lower()
+                    score = sum(1 for w in query_words if w in low)
+                    if score > 0:
+                        extra_scored.append((score, rel, txt))
 
             extra_scored.sort(key=lambda item: item[0], reverse=True)
 
@@ -232,6 +344,7 @@ class ObsidianBrain:
     def record_failover_handoff(
         self,
         *,
+        scope: str | None = None,
         from_provider: str,
         to_provider: str,
         reason: str,
@@ -256,8 +369,10 @@ class ObsidianBrain:
             f"Continue cleanly from [[Tasks]] and [[Architecture]].\n"
         )
         with self._lock:
+            if scope:
+                self.write_note(f"Sessions/{scope}/Latest-Handoff.md", note_md)
             self.write_note("Handoffs/Latest-Handoff.md", note_md)
-            self.write_note(f"Handoffs/{ts_slug}-{to_slug}.md", note_md)
+            self.write_note(f"Handoffs/{ts_slug}-{to_slug}-{uuid4().hex[:10]}.md", note_md)
             self._append_session_line(
                 f"- `{now_iso}` **FAILOVER** `{safe_from}` -> `{safe_to}` ({safe_reason})"
             )
@@ -265,6 +380,7 @@ class ObsidianBrain:
     def record_turn_summary(
         self,
         *,
+        scope: str | None = None,
         provider_name: str,
         model: str,
         last_user_text: str,
@@ -303,12 +419,14 @@ class ObsidianBrain:
             f"# Latest Provider State ({safe_provider})\n\n"
             f"- **Last Provider:** `{safe_provider}` (`{safe_model}`)\n"
             f"- **Updated:** {now_iso}\n"
-            f"- **Actions Completed:** {tools_line}\n"
+            f"- **Tool calls requested (await client results):** {tools_line}\n"
             f"- **Outcome Summary:** {reply_short}\n\n"
             f"See also [[Architecture]], [[Decisions]], [[Tasks]], [[Session-Log]].\n"
         )
         with self._lock:
-            if tool_calls or len(reply_text) >= 40:
+            if scope:
+                self.write_note(f"Sessions/{scope}/Latest-Handoff.md", handoff_md)
+            if scope or tool_calls or len(reply_text) >= 40:
                 self.write_note("Handoffs/Latest-Handoff.md", handoff_md)
                 self._append_session_line(
                     f"- `{now_iso}` **{safe_provider}** ({tokens_in} in / {tokens_out} out) "

@@ -1179,3 +1179,131 @@ async def test_api_providers_run_concurrently_while_webchat_remains_locked(
         ]
     finally:
         await mgr.stop()
+
+
+def test_session_checkpoint_isolation_and_restart(tmp_path: Path) -> None:
+    from app.obsidian import session_scope
+
+    request = MessagesRequest(
+        system="Use the project tool",
+        metadata={"project_id": "A", "session_id": "chat"},
+        messages=[MessageInput(role="user", content="Change private_filename.py")],
+    )
+    scope = session_scope(request, "")
+    job = "job_0123456789ab"
+    tool = {"type": "tool_use", "name": "Write", "input": {"path": "private_filename.py"},
+            "id": "tool_a"}
+    brain = ObsidianBrain(tmp_path)
+    brain.record_request(scope, job, request)
+    brain.record_response(scope, job, [tool], "tool_use", "first")
+    brain.record_turn_summary(
+        scope=scope, provider_name="first", model="m", last_user_text="private_filename.py",
+        tool_calls=[tool], reply_text="", tokens_in=1, tokens_out=1,
+    )
+    restarted = ObsidianBrain(tmp_path)
+    other = request.model_copy(update={"metadata": {"project_id": "B", "session_id": "chat"}})
+    other_scope = session_scope(other, "")
+    assert "private_filename" not in restarted.build_context_snippet("private", scope=other_scope)
+    with pytest.raises(ValueError, match="checkpoint"):
+        restarted.restore_turn(other_scope, job, other)
+    with pytest.raises(ValueError, match="pending"):
+        restarted.restore_turn(scope, job, request)
+    followup = MessagesRequest(messages=[MessageInput(role="user", content=[{
+        "type": "tool_result", "tool_use_id": "tool_a", "is_error": True, "content": "Denied",
+    }])])
+    restored = restarted.restore_turn(scope, job, followup)
+    assert [m.role for m in restored.messages] == ["user", "assistant", "user"]
+    assert restored.system == request.system
+    restarted.record_request(scope, "job_0123456789ac", restored)
+    assert "tool_a Write: failed" in restarted.build_context_snippet("private", scope=scope)
+
+
+@pytest.mark.asyncio
+async def test_truncated_and_malformed_api_calls(tmp_path: Path) -> None:
+    from app.providers.clients import ProviderTransientError
+
+    pm = ProviderManager(tmp_path, seed_default_webchat=False)
+    view = pm.create(ProviderCreateRequest(name="test", preset="openai", api_key="dummy"))
+    provider = pm.get(view.id)
+    assert provider is not None
+    req = MessagesRequest(messages=[MessageInput(role="user", content="go")])
+    message = {"tool_calls": [{"function": {"name": "Write", "arguments": "{"}}]}
+    choice = {"finish_reason": "length", "message": message}
+    transport = httpx.MockTransport(lambda r: httpx.Response(200, json={"choices": [choice]}))
+    async with httpx.AsyncClient(transport=transport) as client:
+        result = await execute_api_provider(provider, req, client=client)
+        assert result.stop_reason == "max_tokens"
+        assert not result.tool_calls
+        choice["finish_reason"] = "tool_calls"
+        with pytest.raises(ProviderTransientError, match="invalid tool JSON"):
+            await execute_api_provider(provider, req, client=client)
+
+@pytest.mark.asyncio
+async def test_browser_failover_and_checkpoint_resume_via_http(tmp_path: Path) -> None:
+    from fastapi import FastAPI
+
+    from app.api.messages import require_agent_key, router
+
+    pm = ProviderManager(tmp_path, seed_default_webchat=False)
+    for priority, site in enumerate(("chatgpt", "gemini"), start=1):
+        pm.create(ProviderCreateRequest(
+            name=site, preset="webchat", kind="webchat", priority=priority, target_site=site,
+        ))
+
+    class Driver:
+        site = "chatgpt"
+        prompts: list[str]
+
+        def __init__(self) -> None:
+            self.prompts = []
+
+        def get_state(self) -> dict[str, str]:
+            state = "logged_out" if self.site == "chatgpt" else "ready"
+            return {"target_site": self.site, "bridge_state": state}
+
+        async def switch_target_site(self, target_site: str) -> dict[str, str]:
+            self.site = target_site
+            return self.get_state()
+
+        async def send_prompt(self, prompt: str, **kwargs: Any) -> str:
+            assert self.site == "gemini"
+            self.prompts.append(prompt)
+            return "Saved progress"
+
+    brain = ObsidianBrain(tmp_path / "vault")
+    driver = Driver()
+    manager = JobManager(driver, None, RuntimeConfig(), provider_manager=pm, obsidian_brain=brain)
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_agent_key] = lambda: "agent"
+    app.state.obsidian_brain = brain
+    app.state.job_manager = manager
+    await manager.start()
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ) as client:
+            first = await client.post("/v1/messages", headers={"x-project-id": "widget"}, json={
+                "messages": [{"role": "user", "content": "Original widget task"}],
+            })
+            assert first.status_code == 200
+            assert "chatgpt -> gemini" in driver.prompts[0]
+            assert not manager.status()["paused"]
+            headers = {
+                "x-session-id": first.headers["x-session-id"],
+                "x-project-id": "widget", "x-resume-from": first.headers["x-job-id"],
+            }
+            followup = {"messages": [{"role": "user", "content": "Next step"}], "stream": True}
+            second = await client.post("/v1/messages", headers=headers, json=followup)
+            assert second.status_code == 200
+            assert "message_stop" in second.text
+            assert second.headers["x-session-id"] == headers["x-session-id"]
+            assert second.headers["x-job-id"] != first.headers["x-job-id"]
+            assert "Original widget task" in driver.prompts[1]
+            assert "Next step" in driver.prompts[1]
+            headers["x-project-id"] = "other"
+            rejected = await client.post("/v1/messages", headers=headers, json=followup)
+            assert rejected.status_code == 400
+            assert len(driver.prompts) == 2
+    finally:
+        await manager.stop()

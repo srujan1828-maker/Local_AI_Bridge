@@ -220,3 +220,11 @@ def test_build_prompt_compacts_history_and_huge_system_to_fit_budget() -> None:
     assert "batch independent Read/Write/Edit" in built.prompt_text
     assert "AGENT MODE:" in built.prompt_text
     assert "NEVER call Edit on a file unless you already read" in built.prompt_text
+
+
+def test_oversized_user_turn_is_rejected() -> None:
+    from app.bridge.prompt_builder import PromptTooLargeError
+
+    request = MessagesRequest(messages=[MessageInput(role="user", content="x" * 80_000)])
+    with pytest.raises(PromptTooLargeError, match="48000"):
+        build_prompt(request)

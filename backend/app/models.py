@@ -6,6 +6,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+BROWSER_ONLY_MODEL = "webchat-only"
+
 BridgeState = Literal["starting", "ready", "logged_out", "captcha", "rate_limited", "error"]
 JobStatus = Literal["queued", "running", "done", "failed", "cancelled"]
 ConversationMode = Literal["new_chat", "reuse"]

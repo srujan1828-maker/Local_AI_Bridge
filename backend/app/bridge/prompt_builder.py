@@ -9,6 +9,10 @@ from typing import Any
 from app.models import CountTokensRequest, MessagesRequest
 
 
+class PromptTooLargeError(ValueError):
+    """Compacted prompt exceeds the configured browser input limit."""
+
+
 @dataclass
 class BuiltPrompt:
     """Flattened prompt representation plus metadata for logging and token estimation."""
@@ -18,6 +22,13 @@ class BuiltPrompt:
     n_messages: int
     n_tools: int
     last_user_text: str
+
+    def check_size(self, limit: int) -> None:
+        if limit > 0 and len(self.prompt_text) > limit:
+            raise PromptTooLargeError(
+                f"Browser prompt needs {len(self.prompt_text)} characters after compaction. "
+                f"The configured limit is {limit}."
+            )
 
 
 def _truncate_text(text: str, max_chars: int) -> str:
@@ -200,7 +211,9 @@ def _compact_tool_description(desc: str, max_len: int = 280) -> str:
 def _format_tools_section(request: MessagesRequest | CountTokensRequest) -> str:
     """Render tool definitions and strict @@TOOL_CALL@@ protocol instructions."""
     tools = request.tools or []
-    if not tools:
+    tool_choice = getattr(request, "tool_choice", None)
+    choice_type = tool_choice.get("type") if isinstance(tool_choice, dict) else tool_choice
+    if not tools or choice_type == "none":
         return ""
 
     tool_specs = [
@@ -212,9 +225,14 @@ def _format_tools_section(request: MessagesRequest | CountTokensRequest) -> str:
         for t in tools
     ]
     tools_json = json.dumps(tool_specs, separators=(",", ":"), ensure_ascii=False)
+    names = {tool.name for tool in tools}
+    file_rules = (
+        "- NEVER call Edit on a file unless you already read "
+        "or created that exact file in an earlier successful tool_result.\n"
+        if "Write" in names or "Edit" in names else ""
+    )
 
     tool_choice_hint = ""
-    tool_choice = getattr(request, "tool_choice", None)
     if isinstance(tool_choice, str):
         tool_choice_hint = f"\nTool choice constraint: {tool_choice}."
     elif isinstance(tool_choice, dict) and tool_choice:
@@ -226,10 +244,8 @@ def _format_tools_section(request: MessagesRequest | CountTokensRequest) -> str:
         "AGENT MODE: You are an active autonomous coding agent wired to live workspace tools, "
         "NOT a passive chatbot.\n"
         "- ALWAYS perform workspace actions directly by emitting @@TOOL_CALL@@ blocks.\n"
-        "- NEVER output shell commands, file code blocks, or copy-paste setup instructions "
-        "in prose when a declared tool (Write, Edit, Bash, Read, Glob) can execute them.\n"
-        "- Create new files with Write. NEVER call Edit on a file unless you already read "
-        "or created that exact file in an earlier successful tool_result.\n"
+        "- Request only tools in this turn's list, using their exact names and parameters.\n"
+        f"{file_rules}"
         "- If a tool call failed or was blocked, do NOT assume that file exists on disk.\n\n"
         "You have access to the following tools (JSON Schemas):\n"
         f"{tools_json}\n\n"
@@ -280,6 +296,20 @@ def _assemble_prompt(
     extra_context: str = "",
 ) -> str:
     sections: list[str] = []
+    if tools_section:
+        sections.append(
+            "You are the coding agent behind a Messages API. The calling client owns the "
+            "project workspace and executes your declared tool calls. Use the project "
+            "instructions, paths and tool results supplied in this request. When a task "
+            "depends on files you have not seen, request the relevant directory listing "
+            "or file contents with the available tools before proposing edits. Continue "
+            "from returned results without repeating completed reads."
+        )
+    else:
+        sections.append(
+            "You are responding through a Messages API. Use the project context and "
+            "conversation supplied below. No workspace tools are available on this turn."
+        )
     if system_text:
         sections.append(f"## Context & Role\n{system_text}")
     if extra_context:
@@ -341,6 +371,8 @@ def build_prompt(
     max_tool_result_chars: int = 12000,
     max_prompt_chars: int = 48000,
     extra_context: str = "",
+    *,
+    enforce_limit: bool = True,
 ) -> BuiltPrompt:
     """Flatten system, tools, and conversation messages into a bounded webchat prompt."""
     raw_system_text = _flatten_system(request.system)
@@ -394,11 +426,9 @@ def build_prompt(
 
     if max_prompt_chars > 0 and len(prompt_text) > max_prompt_chars and system_text:
         # Pass 3: Compact oversized system instructions while keeping head & tail rules.
-        convo_section = "## Conversation\n" + "\n\n".join(convo_lines) if convo_lines else ""
-        overhead = (
-            len(tools_section) + len(convo_section) + len(brain_context) + len(_TURN_FOOTER) + 64
-        )
-        sys_budget = max(2000, max_prompt_chars - overhead)
+        # Measure the actual footer, section headings and separators already rendered.
+        overhead = len(prompt_text) - len(system_text)
+        sys_budget = max(1, max_prompt_chars - overhead - 48)
         if len(system_text) > sys_budget:
             system_text = _truncate_text(system_text, sys_budget)
             prompt_text = _assemble_prompt(system_text, tools_section, convo_lines, brain_context)
@@ -406,10 +436,13 @@ def build_prompt(
     last_user_text = _extract_last_user_text(request, max_tool_result_chars)
     n_tools = len(request.tools) if request.tools else 0
 
-    return BuiltPrompt(
+    built = BuiltPrompt(
         prompt_text=prompt_text,
         system_chars=len(raw_system_text),
         n_messages=len(request.messages),
         n_tools=n_tools,
         last_user_text=last_user_text,
     )
+    if enforce_limit:
+        built.check_size(max_prompt_chars)
+    return built

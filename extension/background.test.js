@@ -183,3 +183,13 @@ test("reportTabHealth handles undefined response from content script gracefully"
   assert.equal(health.current_url, "https://gemini.google.com/app");
   assert.match(health.error, /did not respond/i);
 });
+
+test("a signed-in Gemini chat wins over the active Gemini landing page", async () => {
+  const { mod } = setupChromeMock({
+    tabsQuery: async () => [
+      { id: 1, url: "https://gemini.google.com/about", active: true },
+      { id: 2, url: "https://gemini.google.com/u/1/app/abcd", active: false },
+    ],
+  });
+  assert.equal((await mod.findOrOpenTargetTab(null, "gemini")).id, 2);
+});

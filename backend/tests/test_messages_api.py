@@ -100,7 +100,8 @@ async def test_get_models() -> None:
     data = resp.json()
     assert data["has_more"] is False
     assert data["first_id"] == "web-bridge"
-    assert data["last_id"] == "web-bridge"
+    assert data["last_id"] == "webchat-only"
+    assert data["data"][1]["id"] == "webchat-only"
     assert data["data"][0]["id"] == "web-bridge"
     assert data["data"][0]["type"] == "model"
 

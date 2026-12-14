@@ -74,6 +74,47 @@ def test_extension_ws_auth_and_mode_guards(tmp_path: Path) -> None:
             assert "gemini.google.com" in welcome["site_config"]["url"]
 
 
+@pytest.mark.parametrize("model", ["webchat-only", "web-bridge"])
+def test_http_request_round_trips_over_extension_socket(tmp_path: Path, model: str) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.models import ProviderCreateRequest
+
+    app = _make_ext_app(tmp_path)
+    with (
+        TestClient(app) as client,
+        client.websocket_connect(f"/extension/ws?token={ADMIN_KEY}") as ws,
+    ):
+        assert ws.receive_json()["type"] == "welcome"
+        ws.send_json({"type": "hello", "bridge_state": "error"})
+        api = app.state.provider_manager.create(ProviderCreateRequest(
+            name="First API", preset="openai", api_key="dummy", priority=0,
+        ))
+        if model == "web-bridge":
+            app.state.provider_manager.reorder(["webchat-bridge", api.id])
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(
+                client.post, "/v1/messages", headers={"x-api-key": AGENT_KEY},
+                json={"model": model, "messages": [{"role": "user", "content": "hello"}]},
+            )
+            command = ws.receive_json()
+            if model == "web-bridge":
+                assert command["type"] == "check_health"
+                ws.send_json({
+                    "type": "health_result", "request_id": command["request_id"],
+                    "bridge_state": "ready",
+                })
+                command = ws.receive_json()
+            assert command["type"] == "run_prompt"
+            assert "hello" in command["prompt"]
+            ws.send_json({
+                "type": "prompt_result", "job_id": command["job_id"], "text": "hello back",
+            })
+            reply = pending.result(timeout=10)
+        assert reply.status_code == 200
+        assert reply.json()["content"] == [{"type": "text", "text": "hello back"}]
+
+
 @pytest.mark.asyncio
 async def test_extension_end_to_end_messages_health_screenshot_and_switch(
     tmp_path: Path,

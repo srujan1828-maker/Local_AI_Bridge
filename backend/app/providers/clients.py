@@ -9,6 +9,7 @@ from typing import Any
 from uuid import uuid4
 
 import httpx
+import jsonschema
 
 from app.bridge.prompt_builder import (
     _flatten_message_content,
@@ -382,19 +383,21 @@ async def _call_openai_compatible(
     content_blocks: list[dict[str, Any]] = []
     tool_calls: list[dict[str, Any]] = []
 
-    if native_tcs:
+    if choices[0].get("finish_reason") == "length":
+        content_blocks = [{"type": "text", "text": text_reply}]
+        stop_reason = "max_tokens"
+        reply_summary = text_reply
+    elif native_tcs:
         if text_reply:
             content_blocks.append({"type": "text", "text": text_reply})
         for tc in native_tcs:
             fn = tc.get("function") or {}
             name = str(fn.get("name", ""))
-            args_raw = fn.get("arguments", "{}")
+            args_raw = fn.get("arguments")
             try:
-                args = json.loads(args_raw) if isinstance(args_raw, str) else dict(args_raw)
-                if not isinstance(args, dict):
-                    args = {}
-            except json.JSONDecodeError:
-                args = {}
+                args = json.loads(args_raw) if isinstance(args_raw, str) else args_raw
+            except json.JSONDecodeError as exc:
+                raise ProviderTransientError("Provider returned invalid tool JSON.") from exc
             tb = {
                 "type": "tool_use",
                 "id": str(tc.get("id") or f"toolu_{uuid4().hex[:24]}"),
@@ -594,7 +597,7 @@ async def _call_gemini_api(
             content_blocks.append({"type": "text", "text": txt})
         elif "functionCall" in part and isinstance(part["functionCall"], dict):
             fc = part["functionCall"]
-            args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+            args = fc.get("args", {})
             tb = {
                 "type": "tool_use",
                 "id": f"toolu_{uuid4().hex[:24]}",
@@ -608,6 +611,12 @@ async def _call_gemini_api(
         content_blocks = [{"type": "text", "text": ""}]
 
     stop_reason = "tool_use" if tool_calls else "end_turn"
+    if candidates[0].get("finishReason") == "MAX_TOKENS":
+        stop_reason = "max_tokens"
+        tool_calls = []
+        content_blocks = [block for block in content_blocks if block["type"] == "text"]
+        if not content_blocks:
+            content_blocks = [{"type": "text", "text": ""}]
     reply_summary = "\n".join(text_pieces).strip() or (
         f"[{len(tool_calls)} tool call(s)]" if tool_calls else ""
     )
@@ -779,32 +788,26 @@ async def execute_api_provider(
     client: httpx.AsyncClient | None = None,
 ) -> ProviderCallResult:
     """Invoke a configured non-browser AI API provider and return normalized results."""
-    if provider.kind == "gemini":
-        return await _call_gemini_api(
-            provider,
-            request,
-            obsidian_context,
-            timeout_s=timeout_s,
-            max_tool_result_chars=max_tool_result_chars,
-            client=client,
-        )
-    if provider.kind == "anthropic":
-        return await _call_anthropic_api(
-            provider,
-            request,
-            obsidian_context,
-            timeout_s=timeout_s,
-            max_tool_result_chars=max_tool_result_chars,
-            client=client,
-        )
-    return await _call_openai_compatible(
-        provider,
-        request,
-        obsidian_context,
-        timeout_s=timeout_s,
-        max_tool_result_chars=max_tool_result_chars,
-        client=client,
+    adapter = {
+        "gemini": _call_gemini_api,
+        "anthropic": _call_anthropic_api,
+    }.get(provider.kind, _call_openai_compatible)
+    result = await adapter(
+        provider, request, obsidian_context, timeout_s=timeout_s,
+        max_tool_result_chars=max_tool_result_chars, client=client,
     )
+    tools = {tool.name: tool for tool in request.tools or []}
+    for call in result.tool_calls:
+        name = call.get("name")
+        tool = tools.get(name) if isinstance(name, str) else None
+        if tool is None or not isinstance(call.get("input"), dict):
+            raise ProviderTransientError("Provider returned an unknown tool or invalid arguments.")
+        try:
+            jsonschema.validate(call["input"], tool.input_schema or {})
+        except (jsonschema.SchemaError, jsonschema.ValidationError) as exc:
+            raise ProviderTransientError(f"Invalid arguments for tool {name}.") from exc
+    return result
+
 
 
 async def test_provider_connection(provider: ProviderRecord) -> dict[str, Any]:

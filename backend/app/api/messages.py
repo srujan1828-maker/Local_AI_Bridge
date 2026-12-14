@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -13,7 +14,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.bridge.prompt_builder import build_prompt
-from app.models import CountTokensRequest, MessagesRequest
+from app.models import BROWSER_ONLY_MODEL, CountTokensRequest, MessagesRequest
+from app.obsidian import session_scope
 
 try:
     from app.storage.redaction import redact_secrets
@@ -47,11 +49,13 @@ _WEB_BRIDGE_MODEL: dict[str, Any] = {
     "created_at": "2025-01-01T00:00:00Z",
 }
 
+_BROWSER_MODEL = {**_WEB_BRIDGE_MODEL, "id": BROWSER_ONLY_MODEL, "display_name": "Browser only"}
+
 _MODELS_RESPONSE: dict[str, Any] = {
-    "data": [_WEB_BRIDGE_MODEL],
+    "data": [_WEB_BRIDGE_MODEL, _BROWSER_MODEL],
     "has_more": False,
     "first_id": "web-bridge",
-    "last_id": "web-bridge",
+    "last_id": BROWSER_ONLY_MODEL,
 }
 
 
@@ -76,6 +80,9 @@ def _get_prompt_limits(request: Request) -> tuple[int, int]:
 def _map_execution_error(exc: Exception) -> JSONResponse:
     """Map job/driver/timeout exceptions to Anthropic error JSON responses."""
     exc_name = type(exc).__name__
+
+    if exc_name == "PromptTooLargeError":
+        return anthropic_error(413, "request_too_large", str(exc))
 
     if exc_name in {"BridgePausedError", "QueueOverloadedError"}:
         msg = redact_secrets(str(exc)) or "WebChat Bridge is currently paused or overloaded."
@@ -233,6 +240,8 @@ async def list_models() -> dict[str, Any]:
 @router.get("/models/{model_id}", dependencies=[Depends(require_agent_key)])
 async def retrieve_model(model_id: str) -> Any:
     """Return metadata for a specific model ID or Anthropic 404 not_found_error."""
+    if model_id == BROWSER_ONLY_MODEL:
+        return _BROWSER_MODEL
     if model_id == _WEB_BRIDGE_MODEL["id"]:
         return _WEB_BRIDGE_MODEL
     return anthropic_error(404, "not_found_error", f"Model '{model_id}' not found.")
@@ -246,6 +255,7 @@ async def count_tokens(request: Request, body: CountTokensRequest) -> dict[str, 
         body,
         max_tool_result_chars=max_tool_chars,
         max_prompt_chars=max_prompt_chars,
+        enforce_limit=False,
     )
     est = max(1, len(built.prompt_text) // 4)
     return {"input_tokens": est}
@@ -258,6 +268,27 @@ async def create_message(request: Request, body: MessagesRequest) -> Any:
     if job_manager is None:
         return anthropic_error(503, "overloaded_error", "Job manager is not initialized.")
 
+    metadata = dict(body.metadata or {})
+    session_id = request.headers.get("x-session-id") or metadata.get("session_id")
+    if not isinstance(session_id, str) or not session_id.strip():
+        session_id = uuid4().hex
+    if len(session_id) > 256 or not session_id.isascii() or not session_id.isprintable():
+        return anthropic_error(400, "invalid_request_error", "Invalid session ID.")
+    metadata["session_id"] = session_id
+    if project := request.headers.get("x-project-id"):
+        metadata["project_id"] = project
+    body = body.model_copy(update={"metadata": metadata})
+    if checkpoint := request.headers.get("x-resume-from"):
+        brain = getattr(request.app.state, "obsidian_brain", None)
+        config = getattr(request.app.state, "runtime_config", None)
+        if brain is None or (config and not config.get().obsidian_enabled):
+            return anthropic_error(409, "invalid_request_error", "Vault recovery is disabled.")
+        try:
+            body = await asyncio.to_thread(
+                brain.restore_turn, session_scope(body, session_id), checkpoint, body
+            )
+        except ValueError as exc:
+            return anthropic_error(400, "invalid_request_error", str(exc))
     ip_hash = _client_ip_hash(request)
 
     try:
@@ -278,6 +309,10 @@ async def create_message(request: Request, body: MessagesRequest) -> Any:
     content_blocks = list(getattr(result, "content_blocks", []))
     stop_reason = str(getattr(result, "stop_reason", "end_turn"))
 
+    response_headers = {"X-Session-Id": session_id}
+    if job_id := getattr(result, "job_id", None):
+        response_headers["X-Job-Id"] = job_id
+
     if body.stream:
         return StreamingResponse(
             _stream_anthropic_message(
@@ -292,11 +327,13 @@ async def create_message(request: Request, body: MessagesRequest) -> Any:
             headers={
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
+                **response_headers,
             },
         )
 
     return JSONResponse(
         status_code=200,
+        headers=response_headers,
         content={
             "id": msg_id,
             "type": "message",

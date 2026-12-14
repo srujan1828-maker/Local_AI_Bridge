@@ -479,9 +479,7 @@ class WebChatDriver:
                 count = await loc.count()
                 if count > 0:
                     last = loc.nth(count - 1)
-                    text = await last.text_content()
-                    if text is None:
-                        text = await last.inner_text()
+                    text = await last.inner_text()
                     return count, text.strip()
             except Exception:
                 continue
@@ -496,20 +494,25 @@ class WebChatDriver:
         on_target = bool(self.target_url) and current_url.startswith(self.target_url.rstrip("/"))
         if not on_target and self.target_url:
             await self._page.goto(self.target_url, wait_until="domcontentloaded", timeout=30000)
-            return
 
         if new_chat:
             new_btn = await self._find_visible_locator("new_chat_button", timeout_ms=1500)
-            if new_btn is not None:
-                await new_btn.click()
-                clear_deadline = time.monotonic() + 3.0
-                while time.monotonic() < clear_deadline:
-                    count, _ = await self._count_assistant_messages()
-                    if count == 0:
-                        break
-                    await asyncio.sleep(0.05)
-            elif self.target_url:
-                await self._page.goto(self.target_url, wait_until="domcontentloaded", timeout=30000)
+            if new_btn is None:
+                await self._assert_no_blocking_state()
+                raise BrowserUnavailableError(
+                    "New-chat control is unavailable.", bridge_state="error"
+                )
+            await new_btn.click()
+            clear_deadline = time.monotonic() + 3.0
+            while True:
+                count, _ = await self._count_assistant_messages()
+                if count == 0:
+                    break
+                if time.monotonic() >= clear_deadline:
+                    raise BrowserUnavailableError(
+                        "Previous chat did not clear.", bridge_state="error"
+                    )
+                await asyncio.sleep(0.05)
 
     async def _insert_prompt(self, prompt_loc: Locator, prompt: str) -> None:
         """Insert full prompt quickly via fill() or DOM input event (never type char-by-char)."""
@@ -572,9 +575,10 @@ class WebChatDriver:
         await self._assert_no_blocking_state()
 
         prompt_loc = await self._require_locator("prompt_input", timeout_ms=5000)
-        prev_count, preferred_sel = await self._count_assistant_messages()
         await self._insert_prompt(prompt_loc, prompt)
         send_loc = await self._require_locator("send_button", timeout_ms=5000)
+        _, preferred_sel = await self._count_assistant_messages()
+        prev_count, prev_text = await self._latest_assistant_text(preferred_sel)
         await send_loc.click()
 
         deadline = time.monotonic() + float(timeout_s)
@@ -607,7 +611,7 @@ class WebChatDriver:
                 saw_stop = True
 
             count, current_text = await self._latest_assistant_text(preferred_sel)
-            if count > prev_count:
+            if count > prev_count or (count > 0 and current_text and current_text != prev_text):
                 saw_new_message = True
 
             now = time.monotonic()
@@ -625,7 +629,7 @@ class WebChatDriver:
                 changed = self._set_state("ready", None)
                 if changed:
                     await self._emit_state_changed("ready", None)
-                return current_text
+                return current_text if has_nonempty_reply else ""
 
             await asyncio.sleep(0.1)
 

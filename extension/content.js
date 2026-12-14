@@ -1,6 +1,6 @@
 /* Content script injected into gemini.google.com and chatgpt.com tabs. */
 (() => {
-  const SCRIPT_VERSION = "0.3.1";
+  const SCRIPT_VERSION = chrome.runtime.getManifest().version;
   if (window.__webchatBridgeContentVersion === SCRIPT_VERSION) {
     return;
   }
@@ -322,7 +322,26 @@
     if (tag === "textarea" || tag === "input") {
       return String(el.value || "");
     }
-    return String(el.innerText || el.textContent || "");
+    // Quill stores lines as sibling blocks. A flattened textContent joins them.
+    if (!el.childNodes?.length) return String(el.innerText || el.textContent || "");
+    const parts = [];
+    function append(node) {
+      if (node.nodeType === 3) {
+        parts.push(node.nodeValue || "");
+        return;
+      }
+      const tag = node.tagName;
+      if (tag === "BR") {
+        parts.push("\n");
+        return;
+      }
+      const block = tag === "P" || tag === "DIV" || tag === "LI" || tag === "PRE";
+      if (block && parts.length && !parts[parts.length - 1].endsWith("\n")) parts.push("\n");
+      for (const child of node.childNodes || []) append(child);
+      if (block) parts.push("\n");
+    }
+    for (const child of el.childNodes) append(child);
+    return parts.join("");
   }
 
   function editorMatchesPrompt(el, expectedText) {
@@ -331,14 +350,7 @@
       .replace(/\r\n/g, "\n")
       .replace(/\u00a0/g, " ")
       .trim();
-    if (!exp) return act.length === 0;
-    if (act.length < Math.floor(exp.length * 0.9)) return false;
-    if (act.length > Math.max(Math.ceil(exp.length * 1.15), exp.length + 128)) return false;
-    const expCompact = exp.replace(/\s+/g, " ");
-    const actCompact = act.replace(/\s+/g, " ");
-    const head = expCompact.slice(0, Math.min(48, expCompact.length));
-    const tail = expCompact.slice(-Math.min(48, expCompact.length));
-    return actCompact.includes(head) && actCompact.includes(tail);
+    return act.replace(/\s+/g, " ") === exp.replace(/\s+/g, " ");
   }
 
   function selectAllContents(el) {
@@ -395,22 +407,10 @@
   }
 
   function populateParagraphsFragment(el, text) {
-    // Group by blank-line paragraphs and preserve single newlines with <br> so large prompts stay under ~100 <p> nodes.
-    const paragraphs = String(text || "").split(/\r?\n\r?\n/);
     const frag = document.createDocumentFragment();
-    for (const para of paragraphs) {
+    for (const line of text.split(/\r\n|\n|\r/)) {
       const p = document.createElement("p");
-      const subLines = para.split(/\r?\n/);
-      if (subLines.length === 1 && subLines[0].length === 0) {
-        p.appendChild(document.createElement("br"));
-      } else {
-        subLines.forEach((line, idx) => {
-          if (idx > 0) p.appendChild(document.createElement("br"));
-          if (line.length > 0) {
-            p.appendChild(document.createTextNode(line));
-          }
-        });
-      }
+      p.appendChild(line ? document.createTextNode(line) : document.createElement("br"));
       frag.appendChild(p);
     }
     el.replaceChildren(frag);
@@ -458,19 +458,7 @@
       return;
     }
 
-    // Strategy 1: Structured <p>/<br> DocumentFragment + InputEvent (fast O(N) & avoids execCommand freeze/truncation)
-    try {
-      clearContentEditable(el);
-      populateParagraphsFragment(el, text);
-      await sleep(80);
-      if (editorMatchesPrompt(el, text)) {
-        return;
-      }
-    } catch {
-      // Continue to Strategy 2
-    }
-
-    // Strategy 2: Synthetic paste event fallback
+    // Let rich editors process the paste through their own document model first.
     try {
       clearContentEditable(el);
       const dt = new DataTransfer();
@@ -491,6 +479,18 @@
       // Continue to Strategy 3
     }
 
+    // Fall back to structured paragraphs if the editor did not handle paste.
+    try {
+      clearContentEditable(el);
+      populateParagraphsFragment(el, text);
+      await sleep(80);
+      if (editorMatchesPrompt(el, text)) {
+        return;
+      }
+    } catch {
+      // Fall through to native text insertion.
+    }
+
     // Strategy 3: execCommand fallback (only for small prompts; large prompts hang Quill)
     if (text.length <= 2000) {
       try {
@@ -507,8 +507,6 @@
       }
     }
 
-    populateParagraphsFragment(el, text);
-    await sleep(80);
   }
 
   function sleep(ms) {
@@ -525,15 +523,17 @@
 
     if (newChat) {
       const newBtn = findVisible(siteConfig.new_chat_button);
-      if (newBtn) {
-        newBtn.el.click();
-        const clearDeadline = Date.now() + 3000;
-        while (Date.now() < clearDeadline) {
-          const { count } = countMessages(siteConfig.assistant_message);
-          if (count === 0) break;
-          await sleep(50);
+      if (!newBtn) {
+        return { ok: false, bridge_state: "error", error: "New-chat control is unavailable." };
+      }
+      newBtn.el.click();
+      const clearDeadline = Date.now() + 3000;
+      await sleep(250);
+      while (countMessages(siteConfig.assistant_message).count > 0) {
+        if (Date.now() >= clearDeadline) {
+          return { ok: false, bridge_state: "error", error: "Previous chat did not clear." };
         }
-        await sleep(250);
+        await sleep(50);
       }
     }
 
@@ -552,20 +552,17 @@
       };
     }
 
-    const { count: prevCount, selector: preferredSelector } = countMessages(
-      siteConfig.assistant_message
-    );
-
     await insertPrompt(promptHit.el, prompt);
     await sleep(150);
 
-    const insertedLen = readEditorText(promptHit.el).trim().length;
-    if (prompt.trim().length > 0 && insertedLen === 0) {
+    const editor = findVisible(siteConfig.prompt_input)?.el;
+    const insertedLen = editor ? readEditorText(editor).trim().length : 0;
+    if (!editor || !editorMatchesPrompt(editor, prompt)) {
       return {
         ok: false,
         bridge_state: "error",
         selector: "prompt_input",
-        error: `Prompt insertion left editor empty (expected ${prompt.length} chars).`,
+        error: `Editor did not retain the full prompt (${insertedLen}/${prompt.length} characters).`,
       };
     }
 
@@ -580,6 +577,8 @@
         error: `Could not find visible/enabled send_button after inserting prompt (${insertedLen}/${prompt.length} chars).`,
       };
     }
+    const { selector: preferredSelector } = countMessages(siteConfig.assistant_message);
+    const baseline = latestAssistantText(siteConfig.assistant_message, preferredSelector);
     sendHit.el.click();
 
     const pollStartedAt = Date.now();
@@ -589,7 +588,6 @@
     let sawStop = false;
     let sawStopGoneSince = null;
     let sawNewMessage = false;
-    let retriedSendClick = false;
     let lastText = "";
     let lastChangeAt = pollStartedAt;
     let lastProgressAt = pollStartedAt;
@@ -642,20 +640,15 @@
         siteConfig.assistant_message,
         preferredSelector
       );
-      if (count > prevCount) sawNewMessage = true;
-
-      // Safety retry if send click was dropped while prompt stayed in the editor
-      if (
-        !retriedSendClick &&
-        !sawStop &&
-        !sawNewMessage &&
-        now - pollStartedAt >= 2000 &&
-        readEditorText(promptHit.el).trim().length >= Math.min(20, insertedLen)
-      ) {
-        retriedSendClick = true;
-        const retrySend = findVisible(siteConfig.send_button, { requireEnabled: true });
-        if (retrySend) {
-          retrySend.el.click();
+      if (count > baseline.count || (count > 0 && text && text !== baseline.text)) {
+        sawNewMessage = true;
+      }
+      if (!sawStop && !sawNewMessage && now - pollStartedAt >= 5000) {
+        const currentEditor = findVisible(siteConfig.prompt_input)?.el;
+        if (currentEditor && editorMatchesPrompt(currentEditor, prompt) &&
+            findVisible(siteConfig.send_button, { requireEnabled: true })) {
+          return { ok: false, bridge_state: "error", selector: "send_button",
+            error: "The prompt is still in the editor after Send. The chat did not acknowledge submission." };
         }
       }
 
